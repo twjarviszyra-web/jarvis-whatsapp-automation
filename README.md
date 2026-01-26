@@ -36,8 +36,8 @@ Receives the response from Jarvis.
 Replies instantly on WhatsApp.
 
 📦 Setup
-git clone https://github.com/your-username/whatsapp-jarvis-controller.git
-cd whatsapp-jarvis-controller
+git clone https://github.com/twjarviszyra-web/jarvis-whatsapp-automation.git
+cd jarvis-whatsapp-automation
 pip install -r requirements.txt
 
 ▶️ Running the Bot
