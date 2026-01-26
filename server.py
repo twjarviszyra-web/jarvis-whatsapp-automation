@@ -1,4 +1,4 @@
-import customtkinter as ctk
+import sys
 import os
 import json
 import threading
@@ -6,456 +6,550 @@ import subprocess
 import requests
 import qrcode
 import shutil
-import sys
+import io
+import time
 from flask import Flask, request
 from groq import Groq
-from PIL import Image
 
-# ================== CONFIG & CONSTANTS ==================
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QTextEdit, QStackedWidget, QWidget, QLineEdit, 
+                             QGridLayout, QVBoxLayout, QHBoxLayout, QPushButton, QFrame, QLabel, 
+                             QSizePolicy, QScrollBar, QDialog, QFormLayout, QDialogButtonBox, 
+                             QTabWidget, QListWidget, QListWidgetItem, QMessageBox)
+from PyQt5.QtGui import (QIcon, QPainter, QMovie, QColor, QTextCharFormat, QFont, QPixmap, QTextBlockFormat, QImage)
+from PyQt5.QtCore import Qt, QSize, QTimer, pyqtSignal, QObject, QThread
+
+# ==========================================================================================
+# ⚙️ GLOBAL CONFIG
+# ==========================================================================================
+
 CONFIG_FILE = "config.json"
 MEMORY_FILE = "memory.json"
-NODE_API = "http://localhost:3000"
-GIF_PATH = "tw.gif"
-
-# Theme Colors (Cyberpunk Style)
-COLOR_BG = "#050505"      # Pitch Black
-COLOR_PANEL = "#141414"   # Dark Gray
-COLOR_ACCENT = "#00E5FF"  # Cyan/Electric Blue
-COLOR_TEXT = "#FFFFFF"
-COLOR_DANGER = "#FF2E2E"
+NODE_API = "http://localhost:3080"
+FLASK_PORT = 5000
 
 DEFAULT_CONFIG = {
     "GROQ_API_KEY": "",
     "USER_PROMPT": "Be concise and helpful.",
-    "CONTACTS": [] # List of {number, name, instruction}
+    "CONTACTS": [] 
 }
 
-# ================== FLASK SERVER (BACKGROUND) ==================
-app = Flask(__name__)
-gui_ref = None
+current_dir = os.getcwd()
+GraphicsDirPath = rf"{current_dir}\Frontend\Graphics"
 
-@app.route("/update_status", methods=["POST"])
-def update_status():
-    if gui_ref: gui_ref.handle_node_status(request.json)
-    return {"status": "ok"}
+def GraphicsPath(Filename):
+    path = os.path.join(GraphicsDirPath, Filename)
+    if not os.path.exists(path):
+        return "" # Handle missing gracefully or return placeholder
+    return path
 
-@app.route("/incoming", methods=["POST"])
-def incoming():
-    if gui_ref:
-        gui_ref.log_msg(f"MSG FROM {request.json['sender']}", request.json['text'])
-        threading.Thread(target=gui_ref.process_ai, args=(request.json,)).start()
-    return {"status": "queued"}
+# ==========================================================================================
+# 🧩 BACKEND WORKERS & LOGIC
+# ==========================================================================================
 
-# ================== GIF COMPONENT ==================
-class CyberGif(ctk.CTkLabel):
-    def __init__(self, master, filename, size=(200, 200)):
-        super().__init__(master, text="")
-        self.frames = []
-        self.idx = 0
-        self.running = True
-        try:
-            im = Image.open(filename)
-            for i in range(im.n_frames):
-                im.seek(i)
-                self.frames.append(ctk.CTkImage(im.copy(), size=size))
-            self.animate()
-        except:
-            self.configure(text="[GIF ERROR]", text_color="red")
+class FlaskWorker(QThread):
+    """
+    Runs the Flask server in a separate thread.
+    Emits signals to the GUI when requests come in.
+    """
+    # Signals must be defined on the class
+    sig_status_update = pyqtSignal(dict)
+    sig_new_message = pyqtSignal(dict) # {sender, text}
 
-    def animate(self):
-        if not self.running or not self.frames: return
-        self.configure(image=self.frames[self.idx])
-        self.idx = (self.idx + 1) % len(self.frames)
-        self.after(50, self.animate)
-
-# ================== MAIN GUI CLASS ==================
-class TwBotGUI(ctk.CTk):
     def __init__(self):
         super().__init__()
+        self.app = Flask(__name__)
         
-        # 1. Window Setup
-        self.title("Jarvis | TW_AI System")
-        self.iconbitmap("icon.ico") 
-        self.geometry("1100x700")
-        self.configure(fg_color=COLOR_BG)
-        self.resizable(True, True) # ALLOW MAXIMIZE
-        
-        # 2. State & Config
+        # Define routes inside __init__ to bind to *this* instance
+        @self.app.route("/update_status", methods=["POST"])
+        def update_status():
+            self.sig_status_update.emit(request.json)
+            return {"status": "ok"}
+
+        @self.app.route("/incoming", methods=["POST"])
+        def incoming():
+            data = request.json
+            self.sig_new_message.emit(data)
+            return {"status": "queued"}
+
+    def run(self):
+        # Run Flask without the reloader to avoid thread issues
+        self.app.run(port=FLASK_PORT, use_reloader=False)
+
+class BotController(QObject):
+    """
+    Manages the 'Brain' of the bot: Node process, AI Logic, Configuration.
+    Living on the main thread (mostly) but launching threads for heavy lifting.
+    """
+    sig_log = pyqtSignal(str, str) # source, message
+    sig_qr_ready = pyqtSignal(object) # QPixmap
+    sig_status_change = pyqtSignal(str) # "online", "disconnected", "scan_qr"
+
+    def __init__(self):
+        super().__init__()
         self.config = self.load_config()
-        self.groq = None
+        self.groq_client = None
         self.node_proc = None
         self.init_groq()
 
-        # 3. Layout Grid
-        self.grid_columnconfigure(1, weight=1) # Main area expands
-        self.grid_rowconfigure(0, weight=1)
-
-        # 4. Build UI
-        self.create_sidebar()
-        self.create_frames()
-        self.start_services()
-
-    # --- CONFIG MANAGER ---
     def load_config(self):
         if not os.path.exists(CONFIG_FILE): return DEFAULT_CONFIG
         try:
-            with open(CONFIG_FILE, "r") as f: 
+            with open(CONFIG_FILE, "r", encoding='utf-8') as f: 
                 data = json.load(f)
                 if "CONTACTS" not in data: data["CONTACTS"] = []
                 return data
         except: return DEFAULT_CONFIG
 
     def save_config(self):
-        with open(CONFIG_FILE, "w") as f: json.dump(self.config, f, indent=4)
+        with open(CONFIG_FILE, "w", encoding='utf-8') as f: 
+            json.dump(self.config, f, indent=4)
         self.init_groq()
 
-    # --- UI COMPONENTS ---
-    def create_sidebar(self):
-        self.sidebar = ctk.CTkFrame(self, width=220, fg_color=COLOR_PANEL, corner_radius=0)
-        self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.grid_propagate(False)
-
-        # Branding
-        ctk.CTkLabel(self.sidebar, text="TW_AI", font=("Impact", 32), text_color=COLOR_ACCENT).pack(pady=(40, 5))
-        ctk.CTkLabel(self.sidebar, text="WHATSAPP CONTROLLER", font=("Arial", 10), text_color="gray").pack(pady=(0, 40))
-
-        # Navigation Buttons
-        self.nav_btn("📊 DASHBOARD", lambda: self.show_frame("dash"))
-        self.nav_btn("👥 CONTACTS", lambda: self.show_frame("contacts"))
-        self.nav_btn("⚙️ SETTINGS", lambda: self.show_frame("settings"))
-        self.nav_btn("🔗 CONNECT", lambda: self.show_frame("connect"))
-
-        # Status Footer
-        self.status_lbl = ctk.CTkLabel(self.sidebar, text="⚫ SYSTEM OFFLINE", font=("Consolas", 12))
-        self.status_lbl.pack(side="bottom", pady=20)
-
-    def nav_btn(self, text, cmd):
-        btn = ctk.CTkButton(self.sidebar, text=text, fg_color="transparent", hover_color="#222", 
-                            anchor="w", font=("Arial", 14, "bold"), height=50, corner_radius=0, command=cmd)
-        btn.pack(fill="x", padx=0)
-
-    def create_frames(self):
-        # Container for all pages
-        self.container = ctk.CTkFrame(self, fg_color="transparent")
-        self.container.grid(row=0, column=1, sticky="nsew", padx=20, pady=20)
-        self.container.grid_columnconfigure(0, weight=1)
-        self.container.grid_rowconfigure(0, weight=1)
-
-        # 1. Dashboard Page
-        self.page_dash = ctk.CTkFrame(self.container, fg_color="transparent")
-        self.build_dashboard()
-
-        # 2. Contacts Page
-        self.page_contacts = ctk.CTkFrame(self.container, fg_color="transparent")
-        self.build_contacts()
-
-        # 3. Settings Page
-        self.page_settings = ctk.CTkFrame(self.container, fg_color="transparent")
-        self.build_settings()
-
-        # 4. Connect Page
-        self.page_connect = ctk.CTkFrame(self.container, fg_color="transparent")
-        self.build_connect()
-
-        self.show_frame("dash")
-
-    def show_frame(self, name):
-        for frame in [self.page_dash, self.page_contacts, self.page_settings, self.page_connect]:
-            frame.grid_forget()
-        
-        if name == "dash": self.page_dash.grid(row=0, column=0, sticky="nsew")
-        if name == "contacts": 
-            self.refresh_contact_list() # Reload list
-            self.page_contacts.grid(row=0, column=0, sticky="nsew")
-        if name == "settings": self.page_settings.grid(row=0, column=0, sticky="nsew")
-        if name == "connect": self.page_connect.grid(row=0, column=0, sticky="nsew")
-
-    # --- DASHBOARD LOGIC ---
-    def build_dashboard(self):
-        # Top Bar
-        head = ctk.CTkFrame(self.page_dash, fg_color="transparent")
-        head.pack(fill="x", pady=(0, 10))
-        ctk.CTkLabel(head, text="LIVE NEURAL FEED", font=("Arial", 20, "bold"), text_color=COLOR_ACCENT).pack(side="left")
-
-        # Split View
-        content = ctk.CTkFrame(self.page_dash, fg_color="transparent")
-        content.pack(fill="both", expand=True)
-
-        # Terminal Log
-        self.log_box = ctk.CTkTextbox(content, fg_color="#0A0A0A", text_color="#00FF00", 
-                                      font=("Consolas", 12), border_width=1, border_color="#333")
-        self.log_box.pack(side="left", fill="both", expand=True, padx=(0, 15))
-        
-        # Right Panel (GIF)
-        right = ctk.CTkFrame(content, width=250, fg_color=COLOR_PANEL)
-        right.pack(side="right", fill="y")
-        
-        if os.path.exists(GIF_PATH):
-            CyberGif(right, GIF_PATH).pack(pady=20)
+    def init_groq(self):
+        key = self.config.get("GROQ_API_KEY", "")
+        if key:
+            self.groq_client = Groq(api_key=key)
+            self.sig_log.emit("SYS", "Groq Client Initialized")
         else:
-            ctk.CTkLabel(right, text="NO GIF", text_color="gray").pack(pady=20)
+            self.groq_client = None
+            self.sig_log.emit("SYS", "No Groq API Key found")
 
-        ctk.CTkLabel(right, text="ACTIVE MODULES", font=("Arial", 12, "bold")).pack()
-        ctk.CTkLabel(right, text="• Node.js Core\n• Flask Uplink\n• Groq AI Bridge", justify="left", text_color="gray").pack(pady=10)
+    def start_node(self):
+        threading.Thread(target=self._run_node_thread, daemon=True).start()
 
-    # --- CONTACT MANAGER (NO JSON!) ---
-    def build_contacts(self):
-        top = ctk.CTkFrame(self.page_contacts, fg_color="transparent")
-        top.pack(fill="x", pady=10)
-        ctk.CTkLabel(top, text="CONTACT PROTOCOLS", font=("Arial", 20, "bold"), text_color=COLOR_ACCENT).pack(side="left")
-        ctk.CTkButton(top, text="+ ADD CONTACT", fg_color=COLOR_ACCENT, text_color="black", 
-                      command=self.open_add_contact_popup).pack(side="right")
-
-        # Scrollable List
-        self.contact_list_frame = ctk.CTkScrollableFrame(self.page_contacts, fg_color="#111")
-        self.contact_list_frame.pack(fill="both", expand=True)
-
-    def refresh_contact_list(self):
-        # Clear existing
-        for widget in self.contact_list_frame.winfo_children():
-            widget.destroy()
-
-        # Populate
-        if not self.config["CONTACTS"]:
-            ctk.CTkLabel(self.contact_list_frame, text="No custom protocols defined.", text_color="gray").pack(pady=20)
-            return
-
-        for i, contact in enumerate(self.config["CONTACTS"]):
-            row = ctk.CTkFrame(self.contact_list_frame, fg_color="#222")
-            row.pack(fill="x", pady=5, padx=5)
-            
-            info = f"{contact['name']} ({contact['number']})"
-            ctk.CTkLabel(row, text=info, font=("Arial", 14, "bold"), width=200, anchor="w").pack(side="left", padx=10)
-            ctk.CTkLabel(row, text=f"\"{contact['instruction'][:40]}...\"", text_color="gray").pack(side="left", padx=10)
-            
-            # Delete Button
-            ctk.CTkButton(row, text="DELETE", fg_color=COLOR_DANGER, width=60, 
-                          command=lambda x=i: self.delete_contact(x)).pack(side="right", padx=10, pady=10)
-
-    def delete_contact(self, index):
-        del self.config["CONTACTS"][index]
-        self.save_config()
-        self.refresh_contact_list()
-
-    def open_add_contact_popup(self):
-        win = ctk.CTkToplevel(self)
-        win.title("Add New Protocol")
-        win.geometry("400x400")
-        win.attributes("-topmost", True)
-        win.configure(fg_color="#1a1a1a")
-
-        ctk.CTkLabel(win, text="Name (e.g., Mom)", text_color="white").pack(pady=5)
-        e_name = ctk.CTkEntry(win, fg_color="black"); e_name.pack(fill="x", padx=20)
-
-        ctk.CTkLabel(win, text="Number (e.g., 919876543210)", text_color="white").pack(pady=5)
-        e_num = ctk.CTkEntry(win, fg_color="black"); e_num.pack(fill="x", padx=20)
-
-        ctk.CTkLabel(win, text="Instructions (e.g., Be polite)", text_color="white").pack(pady=5)
-        e_inst = ctk.CTkTextbox(win, height=100, fg_color="black"); e_inst.pack(fill="x", padx=20)
-
-        def save():
-            if e_name.get() and e_num.get():
-                self.config["CONTACTS"].append({
-                    "name": e_name.get(),
-                    "number": e_num.get(),
-                    "instruction": e_inst.get("0.0", "end").strip()
-                })
-                self.save_config()
-                self.refresh_contact_list()
-                win.destroy()
+    def _run_node_thread(self):
+        # Kill existing
+        subprocess.call("taskkill /F /IM node.exe", shell=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         
-        ctk.CTkButton(win, text="SAVE PROTOCOL", fg_color=COLOR_ACCENT, text_color="black", command=save).pack(pady=20)
+        self.sig_log.emit("SYS", "Starting Node.js Bridge...")
+        self.node_proc = subprocess.Popen(
+            ["node", "index.js"], 
+            cwd=current_dir, 
+            shell=True,
+            stdout=subprocess.PIPE, 
+            stderr=subprocess.PIPE
+        )
+        # We could read stdout here but Flask handles the status updates usually
 
-    # --- SETTINGS LOGIC ---
-    def build_settings(self):
-        ctk.CTkLabel(self.page_settings, text="SYSTEM PARAMETERS", font=("Arial", 20, "bold"), text_color=COLOR_ACCENT).pack(anchor="w", pady=(0, 20))
-        
-        # API Key
-        ctk.CTkLabel(self.page_settings, text="GROQ API KEY", anchor="w").pack(fill="x")
-        self.entry_api = ctk.CTkEntry(self.page_settings, fg_color="#111", border_color="gray")
-        self.entry_api.pack(fill="x", pady=(5, 15))
-        self.entry_api.insert(0, self.config["GROQ_API_KEY"])
+    def logout_and_reset(self):
+        # 1. Kill Node
+        subprocess.call("taskkill /F /IM node.exe", shell=True)
+        self.node_proc = None
+        time.sleep(1)
 
-        # Base Prompt (Read Only)
-        ctk.CTkLabel(self.page_settings, text="CORE IDENTITY (HARDCODED)", anchor="w", text_color="gray").pack(fill="x")
-        lbl = ctk.CTkLabel(self.page_settings, text="You are Tw, an AI Assistant. You handle WhatsApp replies.", 
-                           fg_color="#111", corner_radius=5, anchor="w", padx=10)
-        lbl.pack(fill="x", pady=(5, 15))
+        # 2. Delete Auth
+        if os.path.exists("auth"):
+            try:
+                shutil.rmtree("auth")
+                self.sig_log.emit("SYS", "Session files deleted.")
+            except Exception as e:
+                self.sig_log.emit("ERR", f"Delete Auth Failed: {e}")
 
-        # User Prompt
-        ctk.CTkLabel(self.page_settings, text="PERSONALITY / INSTRUCTIONS", anchor="w").pack(fill="x")
-        self.txt_prompt = ctk.CTkTextbox(self.page_settings, height=100, fg_color="#111")
-        self.txt_prompt.pack(fill="x", pady=(5, 20))
-        self.txt_prompt.insert("0.0", self.config["USER_PROMPT"])
+        # 3. Restart
+        self.start_node()
 
-        ctk.CTkButton(self.page_settings, text="SAVE CONFIGURATION", fg_color="#006400", 
-                      height=40, command=self.save_settings_gui).pack(fill="x")
-
-    def save_settings_gui(self):
-        self.config["GROQ_API_KEY"] = self.entry_api.get().strip()
-        self.config["USER_PROMPT"] = self.txt_prompt.get("0.0", "end").strip()
-        self.save_config()
-        self.log_msg("SYS", "Settings Updated Successfully")
-
-    # --- CONNECTION LOGIC ---
-    def build_connect(self):
-        center = ctk.CTkFrame(self.page_connect, fg_color="transparent")
-        center.place(relx=0.5, rely=0.5, anchor="center")
-
-        ctk.CTkLabel(center, text="UPLINK STATUS", font=("Arial", 20, "bold")).pack(pady=10)
-        
-        # QR Box
-        self.qr_label = ctk.CTkLabel(center, text="", width=250, height=250, fg_color="black", corner_radius=10)
-        self.qr_label.pack(pady=10)
-        
-        self.lbl_conn_details = ctk.CTkLabel(center, text="Initialize Connection...", text_color="gray")
-        self.lbl_conn_details.pack(pady=10)
-
-        ctk.CTkButton(center, text="LOGOUT & RESET SESSION", fg_color=COLOR_DANGER, command=self.do_logout).pack(pady=20)
-
-    # --- BACKEND LOGIC ---
-    def start_services(self):
-        # Start Flask
-        threading.Thread(target=lambda: app.run(port=5000, use_reloader=False), daemon=True).start()
-        # Start Node
-        self.log_msg("SYS", "Initializing Node.js Subsystem...")
-        threading.Thread(target=self.run_node, daemon=True).start()
-
-    def run_node(self):
-            # First, kill any existing node.exe processes to prevent "Ghost" bots
-            subprocess.call("taskkill /F /IM node.exe", shell=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            
-            # Start new process
-            self.node_proc = subprocess.Popen(
-                ["node", "index.js"], 
-                cwd=os.getcwd(), 
-                shell=True,
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE
-            )
-
-    def handle_node_status(self, data):
+    def handle_status(self, data):
         status = data.get("status")
         if status == "scan_qr":
-            self.show_qr(data.get("qr_code"))
-            self.lbl_conn_details.configure(text="SCAN QR WITH WHATSAPP")
-            self.status_lbl.configure(text="🟡 WAITING FOR SCAN", text_color="yellow")
+            self.sig_status_change.emit("scan_qr")
+            qr_data = data.get("qr_code")
+            self.generate_qr_pixmap(qr_data)
         elif status == "connected":
-            self.qr_label.configure(image=None, text="✅ SECURE LINK ESTABLISHED")
-            self.lbl_conn_details.configure(text=f"Logged in as: {data.get('user')}")
-            self.status_lbl.configure(text="🟢 ONLINE", text_color=COLOR_ACCENT)
+            self.sig_status_change.emit("online")
+            user = data.get("user", "Unknown")
+            self.sig_log.emit("SYS", f"Connected as {user}")
         elif status == "disconnected":
-            self.status_lbl.configure(text="🔴 DISCONNECTED", text_color="red")
+            self.sig_status_change.emit("disconnected")
 
-    def show_qr(self, data):
-            qr = qrcode.QRCode(border=1)
-            qr.add_data(data)
-            qr.make(fit=True)
-            
-            # 1. Create the QR Wrapper
-            qr_wrapper = qr.make_image(fill_color=COLOR_ACCENT, back_color="black")
-            
-            # 2. Extract the actual PIL Image (Fixes the ValueError)
-            actual_image = qr_wrapper.get_image()
-            
-            # 3. Pass to CustomTkinter
-            img = ctk.CTkImage(light_image=actual_image, dark_image=actual_image, size=(250, 250))
-            self.qr_label.configure(image=img, text="")
+    def generate_qr_pixmap(self, data):
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(data)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="cyan", back_color="black")
+        
+        # Convert PIL to QPixmap
+        buffer = io.BytesIO()
+        img.save(buffer, format="PNG")
+        qimg = QImage.fromData(buffer.getvalue())
+        pixmap = QPixmap.fromImage(qimg)
+        self.sig_qr_ready.emit(pixmap)
 
-    def do_logout(self):
-            # 1. Kill the Node Process aggressively
-            if self.node_proc:
-                subprocess.call("taskkill /F /IM node.exe", shell=True)
-                self.node_proc = None
-            
-            # 2. Wait a split second for Windows to release file locks
-            self.after(1000) 
-            
-            # 3. Delete the Auth folder
-            if os.path.exists("auth"):
-                try:
-                    shutil.rmtree("auth")
-                    self.log_msg("SYS", "Session files deleted.")
-                except Exception as e:
-                    self.log_msg("ERR", f"Could not delete session: {e}")
+    def process_incoming(self, data):
+        sender = data.get("sender")
+        text = data.get("text")
+        self.sig_log.emit(f"MSG [{sender}]", text)
+        
+        threading.Thread(target=self._ai_reply_thread, args=(data,), daemon=True).start()
 
-            # 4. Restart Node
-            self.run_node()
-            self.log_msg("SYS", "System Reset. Waiting for new QR...")
+    def _ai_reply_thread(self, data):
+        if not self.groq_client: return
 
-    def log_msg(self, src, msg):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", f"[{src}] {msg}\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+        chat_id = data.get("chat_id")
+        text = data.get("text")
+        sender = data.get("sender")
 
-    # --- AI BRAIN ---
-    def init_groq(self):
-        key = self.config["GROQ_API_KEY"]
-        self.groq = Groq(api_key=key) if key else None
-
-    def process_ai(self, data):
-            if not self.groq: 
-                return self.log_msg("ERR", "No API Key")
-            
-            chat_id = data["chat_id"]
-            sender = data["sender"]
-            text = data["text"]
-
-            # 1. Check for Custom Contact Instructions
-            contact_instruction = ""
-            for c in self.config["CONTACTS"]:
-                if c["number"] in sender:
-                    contact_instruction = f"Important: You are talking to {c['name']}. {c['instruction']}"
-                    self.log_msg("AI", f"Recognized Contact: {c['name']}")
-                    break
-
-            # 2. Build Prompt
-            system_p = f"""
-            You are Tw, a personal assistant handling WhatsApp.
-            Your owner has provided this personality: {self.config['USER_PROMPT']}
-            {contact_instruction}
-            Never break character. Keep replies under 2 sentences.
-            """
-
-            # 3. Memory
-            history = []
-            try:
-                # FIX: Added encoding='utf-8'
-                with open(MEMORY_FILE, "r", encoding="utf-8") as f: 
+        # 1. Check Contact Instructions
+        contact_ins = ""
+        for c in self.config["CONTACTS"]:
+            if c["number"] in sender:
+                contact_ins = f"Important: You are talking to {c['name']}. {c['instruction']}"
+                self.sig_log.emit("AI", f"Identified Contact: {c['name']}")
+                break
+        
+        # 2. History
+        history = []
+        try:
+            if os.path.exists(MEMORY_FILE):
+                with open(MEMORY_FILE, "r", encoding='utf-8') as f:
                     mem = json.load(f)
                     history = mem.get(chat_id, [])[-6:]
-            except: pass
+        except: pass
 
-            msgs = [{"role": "system", "content": system_p}]
-            for m in history: msgs.append({"role": m["role"], "content": m["text"]})
-            msgs.append({"role": "user", "content": text})
+        # 3. Construct Messages
+        system_prompt = f"""
+        You are Jarvis, a personal assistant handling WhatsApp.
+        Configuration: {self.config.get('USER_PROMPT', '')}
+        {contact_ins}
+        Keep replies concise (under 2 sentences) and professional yet cool.
+        """
+        
+        msgs = [{"role": "system", "content": system_prompt}]
+        for m in history: msgs.append({"role": m["role"], "content": m["text"]})
+        msgs.append({"role": "user", "content": text})
 
-            try:
-                resp = self.groq.chat.completions.create(model="llama-3.3-70b-versatile", messages=msgs)
-                reply = resp.choices[0].message.content
-                
-                # Send to Node
-                requests.post(f"{NODE_API}/send", json={"chat_id": chat_id, "message": reply})
-                self.log_msg("TW_AI", f"Replied: {reply}")
+        # 4. Call Groq
+        try:
+            resp = self.groq_client.chat.completions.create(model="llama-3.3-70b-versatile", messages=msgs)
+            reply = resp.choices[0].message.content
 
-                # Save Memory
-                history.append({"role": "user", "text": text})
-                history.append({"role": "assistant", "text": reply})
-                
-                all_mem = {}
-                if os.path.exists(MEMORY_FILE):
-                    # FIX: Added encoding='utf-8'
-                    with open(MEMORY_FILE, "r", encoding="utf-8") as f: all_mem = json.load(f)
-                
-                all_mem[chat_id] = history
-                
-                # FIX: Added encoding='utf-8' (This fixes the charmap error)
-                with open(MEMORY_FILE, "w", encoding="utf-8") as f: json.dump(all_mem, f, ensure_ascii=False, indent=2)
+            # 5. Send back
+            requests.post(f"{NODE_API}/send", json={"chat_id": chat_id, "message": reply})
+            self.sig_log.emit("JARVIS", reply)
 
-            except Exception as e:
-                self.log_msg("ERR", str(e))
+            # 6. Save Memory
+            history.append({"role": "user", "text": text})
+            history.append({"role": "assistant", "text": reply})
+            
+            all_mem = {}
+            if os.path.exists(MEMORY_FILE):
+                with open(MEMORY_FILE, "r", encoding='utf-8') as f: all_mem = json.load(f)
+            all_mem[chat_id] = history
+            
+            with open(MEMORY_FILE, "w", encoding='utf-8') as f: 
+                json.dump(all_mem, f, ensure_ascii=False, indent=2)
 
-if __name__ == "__main__":
-    gui_ref = TwBotGUI()
-    gui_ref.mainloop()
+        except Exception as e:
+            self.sig_log.emit("ERR", str(e))
+
+# ==========================================================================================
+# 🎨 UI / SETTINGS DIALOGS
+# ==========================================================================================
+
+class SettingsDialog(QDialog):
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.setWindowTitle("System Configuration")
+        self.setStyleSheet("""
+            QDialog { background-color: #1a1a1a; color: white; }
+            QLabel { color: #ccc; font-family: Segoe UI; font-size: 14px; }
+            QLineEdit, QTextEdit { 
+                background-color: #2b2b2b; color: cyan; 
+                border: 1px solid #444; padding: 5px; border-radius: 4px;
+            }
+            QTabWidget::pane { border: 1px solid #444; }
+            QTabBar::tab { background: #333; color: white; padding: 8px 20px; }
+            QTabBar::tab:selected { background: #00BFFF; color: black; }
+            QPushButton { 
+                background-color: #444; color: white; padding: 6px; border-radius: 4px;
+            }
+            QPushButton:hover { background-color: #555; }
+        """)
+        self.resize(600, 500)
+        self.initUI()
+
+    def initUI(self):
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        
+        # TAB 1: General
+        self.tab_general = QWidget()
+        self.init_general_tab()
+        self.tabs.addTab(self.tab_general, "General")
+
+        # TAB 2: Contacts
+        self.tab_contacts = QWidget()
+        self.init_contacts_tab()
+        self.tabs.addTab(self.tab_contacts, "Contacts")
+
+        layout.addWidget(self.tabs)
+        
+        # Save Button
+        btn_save = QPushButton("Save All Config")
+        btn_save.setStyleSheet("background-color: #006400; font-weight: bold;")
+        btn_save.clicked.connect(self.save_all)
+        layout.addWidget(btn_save)
+
+    def init_general_tab(self):
+        form = QFormLayout(self.tab_general)
+        form.setSpacing(15)
+        
+        self.inp_key = QLineEdit(self.controller.config.get("GROQ_API_KEY", ""))
+        self.inp_prompt = QTextEdit()
+        self.inp_prompt.setPlainText(self.controller.config.get("USER_PROMPT", ""))
+        self.inp_prompt.setPlaceholderText("Define the AI personality here...")
+
+        form.addRow("Groq API Key:", self.inp_key)
+        form.addRow("System Prompt:", self.inp_prompt)
+
+    def init_contacts_tab(self):
+        layout = QVBoxLayout(self.tab_contacts)
+        
+        # Add New
+        add_box = QHBoxLayout()
+        self.new_name = QLineEdit(); self.new_name.setPlaceholderText("Name")
+        self.new_num = QLineEdit(); self.new_num.setPlaceholderText("Number (e.g. 9198...)")
+        self.new_ins = QLineEdit(); self.new_ins.setPlaceholderText("Custom Instruction")
+        btn_add = QPushButton("+ Add")
+        btn_add.clicked.connect(self.add_contact)
+        
+        add_box.addWidget(self.new_name)
+        add_box.addWidget(self.new_num)
+        add_box.addWidget(self.new_ins)
+        add_box.addWidget(btn_add)
+        
+        layout.addLayout(add_box)
+
+        # List
+        self.contact_list = QListWidget()
+        self.refresh_contacts()
+        layout.addWidget(self.contact_list)
+
+        # Delete
+        btn_del = QPushButton("Delete Selected")
+        btn_del.setStyleSheet("background-color: #8B0000;")
+        btn_del.clicked.connect(self.delete_contact)
+        layout.addWidget(btn_del)
+
+    def refresh_contacts(self):
+        self.contact_list.clear()
+        for c in self.controller.config["CONTACTS"]:
+            item = QListWidgetItem(f"{c['name']} | {c['number']} | {c['instruction']}")
+            self.contact_list.addItem(item)
+
+    def add_contact(self):
+        name = self.new_name.text().strip()
+        num = self.new_num.text().strip()
+        ins = self.new_ins.text().strip()
+        if name and num:
+            self.controller.config["CONTACTS"].append({"name": name, "number": num, "instruction": ins})
+            self.refresh_contacts()
+            self.new_name.clear(); self.new_num.clear(); self.new_ins.clear()
+
+    def delete_contact(self):
+        row = self.contact_list.currentRow()
+        if row >= 0:
+            del self.controller.config["CONTACTS"][row]
+            self.refresh_contacts()
+
+    def save_all(self):
+        self.controller.config["GROQ_API_KEY"] = self.inp_key.text().strip()
+        self.controller.config["USER_PROMPT"] = self.inp_prompt.toPlainText().strip()
+        self.controller.save_config()
+        QMessageBox.information(self, "Saved", "Configuration updated successfully.")
+        self.accept()
+
+# ==========================================================================================
+# 🎨 MAIN UI
+# ==========================================================================================
+
+class CustomTopBar(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedHeight(40)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 10, 0)
+        layout.addStretch()
+
+        # Settings
+        btn_settings = QPushButton()
+        btn_settings.setIcon(QIcon(GraphicsPath("Settings.png")))
+        btn_settings.setFixedSize(30, 30)
+        btn_settings.setStyleSheet("background: transparent; border: none;")
+        btn_settings.clicked.connect(parent.open_settings)
+        layout.addWidget(btn_settings)
+
+        # Close
+        btn_close = QPushButton()
+        btn_close.setIcon(QIcon(GraphicsPath("Close.png")))
+        btn_close.setFixedSize(30, 30)
+        btn_close.setStyleSheet("background: transparent; border: none;")
+        btn_close.clicked.connect(parent.close)
+        layout.addWidget(btn_close)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton: self.parent().offset = event.pos()
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.LeftButton and self.parent().offset:
+            self.parent().move(event.globalPos() - self.parent().offset)
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.resize(1100, 700)
+        self.setStyleSheet("background-color: black;")
+        self.offset = None
+
+        # Controller & Workers
+        self.controller = BotController()
+        # Connect Signals
+        self.controller.sig_log.connect(self.append_log)
+        self.controller.sig_qr_ready.connect(self.show_qr_view)
+        self.controller.sig_status_change.connect(self.update_status_label)
+
+        self.flask_worker = FlaskWorker()
+        self.flask_worker.sig_status_update.connect(self.controller.handle_status)
+        self.flask_worker.sig_new_message.connect(self.controller.process_incoming)
+        self.flask_worker.start()
+
+        self.initUI()
+        
+        # auto-start node logic after short delay
+        QTimer.singleShot(1000, self.controller.start_node)
+
+    def initUI(self):
+        # Layout
+        central = QWidget()
+        main_layout = QHBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # --- LEFT PANEL ---
+        left_panel = QWidget()
+        left_panel.setStyleSheet("background-color: #050505; border-right: 1px solid #222;")
+        lp_layout = QVBoxLayout(left_panel)
+        
+        # GIF
+        self.gif_label = QLabel()
+        self.gif_label.setAlignment(Qt.AlignCenter)
+        self.movie = QMovie(GraphicsPath("Jarvis1.gif"))
+        self.movie.setScaledSize(QSize(300, 225))
+        self.gif_label.setMovie(self.movie)
+        self.movie.start()
+        lp_layout.addStretch()
+        lp_layout.addWidget(self.gif_label)
+        lp_layout.addStretch()
+        
+        # Status
+        self.status_label = QLabel("INITIALIZING...")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label.setStyleSheet("color: gray; font-size: 14px; font-family: Segoe UI; letter-spacing: 2px;")
+        lp_layout.addWidget(self.status_label)
+        lp_layout.addSpacing(30)
+        
+        # --- RIGHT PANEL ---
+        right_panel = QWidget()
+        rp_layout = QVBoxLayout(right_panel)
+        rp_layout.setContentsMargins(0,0,0,0)
+        
+        # Top Bar
+        rp_layout.addWidget(CustomTopBar(self))
+        
+        # Stacked Widget (Chat vs QR)
+        self.stack = QStackedWidget()
+        
+        # Page 1: Chat
+        self.chat_view = QTextEdit()
+        self.chat_view.setReadOnly(True)
+        self.chat_view.setStyleSheet("""
+            QTextEdit { background: transparent; border: none; font-size: 13px; color: #ccc; padding: 20px; }
+            QScrollBar:vertical { width: 8px; background: #111; }
+            QScrollBar::handle:vertical { background: cyan; border-radius: 4px; }
+        """)
+        self.stack.addWidget(self.chat_view)
+        
+        # Page 2: QR Code
+        self.qr_page = QWidget()
+        qr_layout = QVBoxLayout(self.qr_page)
+        qr_layout.setAlignment(Qt.AlignCenter)
+        
+        self.qr_img_label = QLabel()
+        self.qr_img_label.setAlignment(Qt.AlignCenter)
+        self.qr_img_label.setFixedSize(300, 300)
+        self.qr_img_label.setStyleSheet("border: 2px solid cyan; border-radius: 10px;")
+        
+        lbl_info = QLabel("SCAN WITH WHATSAPP")
+        lbl_info.setStyleSheet("color: cyan; font-size: 18px; font-weight: bold; margin-top: 20px;")
+        
+        btn_reset = QPushButton("RESET SESSION")
+        btn_reset.setFixedSize(200, 40)
+        btn_reset.setStyleSheet("background-color: #8B0000; color: white; border-radius: 5px; font-weight: bold;")
+        btn_reset.clicked.connect(self.reset_session)
+        
+        qr_layout.addWidget(self.qr_img_label)
+        qr_layout.addWidget(lbl_info, alignment=Qt.AlignCenter)
+        qr_layout.addWidget(btn_reset, alignment=Qt.AlignCenter)
+        
+        self.stack.addWidget(self.qr_page)
+        
+        rp_layout.addWidget(self.stack)
+
+        # Assemble
+        main_layout.addWidget(left_panel, 35)
+        main_layout.addWidget(right_panel, 65)
+        self.setCentralWidget(central)
+
+    # --- SLOTS ---
+    def append_log(self, source, msg):
+        color = "#00FF00" if source == "JARVIS" else ("#00BFFF" if source == "SYS" else ("#FF4500" if source == "ERR" else "white"))
+        
+        cursor = self.chat_view.textCursor()
+        fmt = QTextCharFormat()
+        
+        # Source
+        fmt.setForeground(QColor("gray"))
+        cursor.insertText(f"[{source}] ", fmt)
+        
+        # Message
+        fmt.setForeground(QColor(color))
+        cursor.insertText(f"{msg}\n", fmt)
+        
+        self.chat_view.setTextCursor(cursor)
+        self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
+
+    def update_status_label(self, status):
+        if status == "online":
+            self.status_label.setText("SYSTEM ONLINE")
+            self.status_label.setStyleSheet("color: cyan; font-size: 14px; font-family: Segoe UI; letter-spacing: 2px;")
+            self.stack.setCurrentIndex(0) # Show Chat
+        elif status == "scan_qr":
+            self.status_label.setText("ACTION REQUIRED")
+            self.status_label.setStyleSheet("color: yellow; font-size: 14px; font-family: Segoe UI; letter-spacing: 2px;")
+        elif status == "disconnected":
+            self.status_label.setText("DISCONNECTED")
+            self.status_label.setStyleSheet("color: red; font-size: 14px; font-family: Segoe UI; letter-spacing: 2px;")
+
+    def show_qr_view(self, pixmap):
+        self.qr_img_label.setPixmap(pixmap.scaled(280, 280, Qt.KeepAspectRatio))
+        self.stack.setCurrentIndex(1) # Show QR Page
+
+    def open_settings(self):
+        dial = SettingsDialog(self.controller, self)
+        dial.exec_()
+
+    def reset_session(self):
+        self.controller.logout_and_reset()
+        self.status_label.setText("RESETTING...")
+        self.stack.setCurrentIndex(0)
+
+    def closeEvent(self, event):
+        # Cleanup
+        subprocess.call("taskkill /F /IM node.exe", shell=True)
+        event.accept()
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec_())
